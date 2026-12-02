@@ -89,8 +89,13 @@
   //  LETTURA DELLE FONTI (usata dalle pagine delle fonti e da "Importa da link")
   // =====================================================================
   function getJSON(url, ok, ko) {
+    const headers = { Accept: 'application/json' };
+    let tok = '';
+    try { tok = /api\.discogs\.com/.test(url) ? String(GM_getValue('discogs_token') || '').trim() : ''; } catch (e) { tok = ''; }
+    if (tok) headers.Authorization = 'Discogs token=' + tok;
+    // anonymous: senza i cookie del sito (con i cookie di discogs.com l'API può rispondere 401)
     GM_xmlhttpRequest({
-      method: 'GET', url, headers: { Accept: 'application/json' },
+      method: 'GET', url, headers, anonymous: true,
       onload: (r) => {
         if (r.status !== 200) return ko(r.status);
         let j; try { j = JSON.parse(r.responseText); } catch (e) { return ko('JSON'); }
@@ -789,12 +794,63 @@
   };
 
   // Discogs: release (o master -> release principale), alias dell'artista, anno del master
+  // Pagina della release Discogs (dati "dsdata") nella stessa forma dell'API: serve quando l'API non risponde
+  function discogsPageToApi(doc) {
+    const el = doc && doc.getElementById('dsdata');
+    if (!el) return null;
+    const d = (JSON.parse(el.textContent) || {}).data || {};
+    const rk = Object.keys(d).find((k) => /^Release:\{/.test(k));
+    if (!rk) return null;
+    const rel = d[rk];
+    const ref = (x) => (x && x.__ref ? d[x.__ref] || {} : x || {});
+    const idOf = (x) => { const m = String((x && x.__ref) || '').match(/(\d+)/); return m ? +m[1] : null; };
+    const dur = (n) => (n ? Math.floor(n / 60) + ':' + String(n % 60).padStart(2, '0') : '');
+    const cap = (x) => String(x || '').toLowerCase().replace(/_/g, ' ').replace(/(^|\s)\S/g, (c) => c.toUpperCase());
+    const arts = (l) => (l || []).map((a) => ({ name: a.displayName || ref(a.artist).name || '', anv: a.nameVariation || '', join: a.joiningText || '', id: idOf(a.artist) }));
+    const credits = (l) => (l || []).map((c) => ({ name: c.displayName || ref(c.artist).name || '', anv: c.nameVariation || '', role: c.creditRole || '', tracks: c.applicableTracks || '', id: idOf(c.artist) }));
+    const track = (t) => ({ type_: String(t.trackType || 'TRACK').toLowerCase(), position: t.position || '', title: t.title || '', duration: dur(t.durationInSeconds),
+      artists: arts(t.primaryArtists), extraartists: credits(t.trackCredits), sub_tracks: t.subTracks ? t.subTracks.map(ref).map(track) : undefined });
+    const COMP = { PHONOGRAPHIC_COPYRIGHT: 'Phonographic Copyright (p)', COPYRIGHT: 'Copyright (c)', DISTRIBUTED_BY: 'Distributed By', PRESSED_BY: 'Pressed By', MASTERED_AT: 'Mastered At', MANUFACTURED_BY: 'Manufactured By', LICENSED_FROM: 'Licensed From', LICENSED_TO: 'Licensed To', MARKETED_BY: 'Marketed By', RECORDED_AT: 'Recorded At', MIXED_AT: 'Mixed At', PRINTED_BY: 'Printed By', EXPORTED_BY: 'Exported By' };
+    const labels = [], series = [], companies = [];
+    (rel.labels || []).forEach((l) => {
+      const name = l.displayName || ref(l.label).name || '';
+      const x = { name, catno: l.catalogNumber || 'none', id: idOf(l.label) };
+      if (l.labelRole === 'LABEL') labels.push(x);
+      else if (l.labelRole === 'SERIES') series.push(x);
+      else companies.push({ name, catno: l.catalogNumber || '', entity_type_name: COMP[l.labelRole] || cap(l.labelRole), id: idOf(l.label) });
+    });
+    const ik = Object.keys(rel).find((k) => /^images/.test(k));
+    const img = ik && rel[ik] && rel[ik].edges && rel[ik].edges[0] ? ref(rel[ik].edges[0].node) : null;
+    const full = img && img.fullsize ? String(img.fullsize.__ref || '').match(/"sourceUrl":"([^"]+)"/) : null;
+    const nk = rel.notes ? Object.keys(rel.notes).find((k) => /^html/.test(k)) : null;
+    const notes = nk ? String(rel.notes[nk] || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>') : '';
+    return {
+      id: rel.discogsId, title: rel.title || '', artists: arts(rel.primaryArtists), released: rel.released || '', year: +(String(rel.released || '').slice(0, 4)) || 0,
+      country: rel.country || '', labels, series, companies,
+      formats: (rel.formats || []).map((f) => ({ name: f.name, qty: String(f.quantity || '1'), descriptions: f.description || [], text: f.text || '' })),
+      genres: rel.genres || [], styles: rel.styles || [], notes,
+      identifiers: (rel.barcodes || []).map((b) => ({ type: cap(b.type).replace(/^Matrix Runout$/, 'Matrix / Runout'), value: b.value || '', description: b.description || '' })),
+      extraartists: credits(rel.releaseCredits), tracklist: (rel.tracks || []).map(ref).map(track),
+      master_id: idOf(rel.masterRelease), images: full ? [{ type: 'primary', uri: full[1] }] : []
+    };
+  }
+
   function discogsFetch(kind, id, doc, done, fail, live) {
     const alive = live || (() => true);
     const loadRelease = (rid, master) => {
-      getJSON('https://api.discogs.com/releases/' + rid, (d) => {
+      const fromPage = !master && doc ? discogsPageToApi(doc) : null;
+      getJSON('https://api.discogs.com/releases/' + rid, (d) => withRelease(d, false), (why) => {
+        if (!alive()) return;
+        // API non disponibile: si usano i dati della pagina, se ci sono
+        if (fromPage && String(fromPage.id) === String(rid)) return withRelease(fromPage, true);
+        // 401/403: Discogs chiede l'accesso -> token personale (una volta sola, poi resta salvato)
+        if ((why === 401 || why === 403) && askToken()) return loadRelease(rid, master);
+        fail(why === 401 || why === 403 ? say('Discogs ha rifiutato la richiesta (' + why + '). Serve un token personale: discogs.com/settings/developers', 'Discogs refused the request (' + why + '). A personal token is needed: discogs.com/settings/developers') : why);
+      });
+      function withRelease(d, viaPage) {
         if (!alive()) return;
         const data = normalizeDiscogs(d, doc);
+        if (viaPage) return done(data);
         if (master) { data.masterYear = master.year || null; data.mainRelease = master.main_release || null; data.fromMaster = true; }
         const a0 = (d.artists || []).find((a) => a.id && !/^various$/i.test(a.name || ''));
         const afterArtist = () => {
@@ -811,14 +867,24 @@
           data.aliases = [aj.realname].concat((aj.aliases || []).map((x) => x.name), aj.namevariations || []).filter((x) => typeof x === 'string' && x.trim()).map((x) => x.replace(/\s*\(\d+\)$/, '').trim()).slice(0, 30);
           afterArtist();
         }, () => { if (alive()) afterArtist(); });
-      }, fail);
+      }
     };
+    let asked = false;
+    function askToken() {
+      if (asked || typeof prompt !== 'function') return false;
+      asked = true;
+      const t = prompt(say('Discogs chiede un token personale per leggere i dati.\nCrealo su discogs.com/settings/developers ("Generate new token") e incollalo qui (resta salvato):', 'Discogs asks for a personal token to read the data.\nCreate it at discogs.com/settings/developers ("Generate new token") and paste it here (it stays saved):'), '');
+      if (!t || !t.trim()) return false;
+      GM_setValue('discogs_token', t.trim());
+      return true;
+    }
     if (kind === 'master') {
-      getJSON('https://api.discogs.com/masters/' + id, (mj) => {
+      const getMaster = () => getJSON('https://api.discogs.com/masters/' + id, (mj) => {
         if (!alive()) return;
         if (!mj.main_release) return fail('main_release');
         loadRelease(mj.main_release, mj);
-      }, fail);
+      }, (why) => { if ((why === 401 || why === 403) && askToken()) return getMaster(); fail(why); });
+      getMaster();
     } else loadRelease(id, null);
   }
 
